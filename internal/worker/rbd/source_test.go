@@ -17,8 +17,23 @@ limitations under the License.
 package rbd
 
 import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"strconv"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
 
+	"github.com/go-logr/logr"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/peer"
+
+	apiv1 "github.com/RamenDR/ceph-volsync-plugin/internal/proto/api/v1"
+	"github.com/RamenDR/ceph-volsync-plugin/internal/worker/common"
 	"github.com/RamenDR/ceph-volsync-plugin/internal/worker/constant"
 	"github.com/RamenDR/ceph-volsync-plugin/internal/worker/pipeline"
 )
@@ -268,5 +283,164 @@ func TestRbdIterAdapter_EmptyIterFullDiff(t *testing.T) {
 	}
 	if !blocks[0].IsZero || blocks[0].Offset != 0 || blocks[0].Len != 512 {
 		t.Errorf("expected full zero block [0,512), got offset=%d len=%d isZero=%v", blocks[0].Offset, blocks[0].Len, blocks[0].IsZero)
+	}
+}
+
+// peerWriteHandler records the peer address of each
+// Write stream it serves, keyed by the RequestId of
+// the messages received, and blocks until the client
+// closes the stream.
+type peerWriteHandler struct {
+	mu    sync.Mutex
+	peers map[uint64]string
+}
+
+func (h *peerWriteHandler) Write(
+	stream grpc.BidiStreamingServer[
+		apiv1.WriteRequest, apiv1.WriteResponse,
+	],
+) error {
+	peerAddr := ""
+	if p, ok := peer.FromContext(stream.Context()); ok {
+		peerAddr = p.Addr.String()
+	}
+	for {
+		req, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		h.mu.Lock()
+		if h.peers == nil {
+			h.peers = map[uint64]string{}
+		}
+		for _, b := range req.Blocks {
+			h.peers[b.RequestId] = peerAddr
+		}
+		h.mu.Unlock()
+	}
+}
+
+func (h *peerWriteHandler) peerAddr(id uint64) (string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	addr, ok := h.peers[id]
+	return addr, ok
+}
+
+func (h *peerWriteHandler) recorded() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.peers)
+}
+
+// TestDialDataConns_PrewarmsAndRoundRobins verifies
+// that dialDataConns with n=2 pre-warms the connections
+// to Ready and that dataStreamFactory opens streams
+// round-robin across the 2 connections.
+func TestDialDataConns_PrewarmsAndRoundRobins(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	handler := &peerWriteHandler{}
+	syncServer := common.NewSyncServer(handler, nil, nil)
+	certHandler := &common.CertExchangeHandler{
+		ServerCtx:  ctx,
+		SyncServer: syncServer,
+	}
+	syncServer.SetCertHandler(certHandler)
+	t.Cleanup(syncServer.StopDirectTLS)
+
+	clientCert, err := common.GenerateEphemeralCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := certHandler.ExchangeCerts(ctx, &apiv1.ExchangeCertsRequest{
+		ClientCertPem: clientCert.CertPEM,
+	})
+	if errors.Is(err, syscall.EADDRINUSE) {
+		t.Skipf("direct TLS port unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := net.JoinHostPort(
+		"127.0.0.1", strconv.Itoa(int(resp.DirectTlsPort)),
+	)
+	tlsConfig, err := common.NewClientTLSConfig(clientCert, resp.ServerCertPem)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	conns, err := dialDataConns(
+		ctx, logr.Discard(), address, tlsConfig, defaultDataConnCount,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeDataConns(conns)
+
+	if len(conns) != defaultDataConnCount {
+		t.Fatalf(
+			"expected %d conns, got %d",
+			defaultDataConnCount, len(conns),
+		)
+	}
+	for i, conn := range conns {
+		if state := conn.GetState(); state != connectivity.Ready {
+			t.Errorf("conn %d: state = %v, want Ready", i, state)
+		}
+	}
+
+	factory := dataStreamFactory(conns)
+	const streamCount = 4
+	for i := range streamCount {
+		stream, err := factory(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.Send(&apiv1.WriteRequest{
+			Blocks: []*apiv1.ChangedBlock{{
+				RequestId: uint64(100 + i), //nolint:gosec // G115: test ID
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.CloseSend(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for handler.recorded() < streamCount {
+		if time.Now().After(deadline) {
+			t.Fatalf(
+				"timed out waiting for %d Write messages, got %d",
+				streamCount, handler.recorded(),
+			)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	peerFor := func(i int) string {
+		t.Helper()
+		addr, ok := handler.peerAddr(uint64(100 + i)) //nolint:gosec // G115: test ID
+		if !ok {
+			t.Fatalf("no peer recorded for request %d", 100+i)
+		}
+		return addr
+	}
+	if peerFor(0) == peerFor(1) {
+		t.Fatal("consecutive streams used the same conn")
+	}
+	for i := 2; i < streamCount; i++ {
+		if peerFor(i) != peerFor(i-2) {
+			t.Errorf(
+				"stream %d peer %s, want %s (round-robin)",
+				i, peerFor(i), peerFor(i-2),
+			)
+		}
 	}
 }

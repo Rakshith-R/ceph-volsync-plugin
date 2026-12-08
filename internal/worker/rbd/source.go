@@ -28,7 +28,9 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 
 	"github.com/RamenDR/ceph-volsync-plugin/internal/ceph/config"
 	"github.com/RamenDR/ceph-volsync-plugin/internal/ceph/connection"
@@ -53,6 +55,22 @@ const dataConnWindowSize = 32 * 1024 * 1024
 // dataConnConnWindowSize is the per-connection
 // flow-control window of each direct TLS data connection.
 const dataConnConnWindowSize = 64 * 1024 * 1024
+
+// defaultDataConnCount is the number of direct TLS
+// data connections opened to the destination. It is
+// decoupled from DataSendWorkers: 8 CUBIC flows over a
+// single IPsec SA contend and lose cwnd; 2 TCP
+// connections with 8 multiplexed streams match
+// single/dual-flow throughput while preserving
+// multi-core TLS parallelism.
+const defaultDataConnCount = 2
+
+// dataBatchMaxBytes is the flush threshold for
+// WriteRequest batches. With 4 MiB RBD objects and a
+// >= check in StageSendData, 8 MiB flushes 1x 4 MiB
+// chunk per WriteRequest, minimizing tail finish
+// spread across streams and per-message heap allocations.
+const dataBatchMaxBytes = 8 * 1024 * 1024
 
 // SourceWorker represents an RBD source worker
 // instance.
@@ -179,11 +197,11 @@ func (w *SourceWorker) Sync(
 	destAddr := os.Getenv(constant.EnvDestinationAddress)
 	directAddr := net.JoinHostPort(destAddr, strconv.Itoa(int(resp.DirectTlsPort)))
 
-	cfg := pipeline.Config{ReadWorkers: 16, MaxWindow: 256}
+	cfg := pipeline.Config{ReadWorkers: 16, MaxWindow: 256, DataBatchMaxBytes: dataBatchMaxBytes}
 	cfg.SetDefaults()
 
 	dataConns, err := dialDataConns(
-		ctx, w.Logger, directAddr, tlsConfig, cfg.DataSendWorkers,
+		ctx, w.Logger, directAddr, tlsConfig, defaultDataConnCount,
 	)
 	if err != nil {
 		return fmt.Errorf("direct TLS connect: %w", err)
@@ -202,7 +220,8 @@ func (w *SourceWorker) Sync(
 }
 
 // dialDataConns opens n direct TLS connections to the
-// destination. A gRPC connection multiplexes all of its
+// destination and pre-warms them in parallel. A gRPC
+// connection multiplexes all of its
 // streams over one TCP connection, which a single
 // goroutine encrypts and writes; the data streams are
 // therefore spread over several connections so they
@@ -227,6 +246,29 @@ func dialDataConns(
 		}
 		conns = append(conns, conn)
 	}
+	// Pre-warm the connections in parallel so the
+	// first Write stream does not pay the TCP and TLS
+	// handshake. Do not fail if a connection is not
+	// Ready within the timeout: gRPC connects lazily
+	// and a valid connection may become usable later.
+	prewarmCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var g errgroup.Group
+	for _, conn := range conns {
+		conn.Connect()
+		g.Go(func() error {
+			for {
+				state := conn.GetState()
+				if state == connectivity.Ready || state == connectivity.Shutdown {
+					return nil
+				}
+				if !conn.WaitForStateChange(prewarmCtx, state) {
+					return nil
+				}
+			}
+		})
+	}
+	_ = g.Wait()
 	return conns, nil
 }
 

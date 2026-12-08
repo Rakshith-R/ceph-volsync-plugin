@@ -109,11 +109,11 @@ func (h *syncHarness) sync(
 	}
 	defer func() { _ = device.close() }()
 
-	cfg := pipeline.Config{ReadWorkers: 16, MaxWindow: 256}
+	cfg := pipeline.Config{ReadWorkers: 16, MaxWindow: 256, DataBatchMaxBytes: dataBatchMaxBytes}
 	cfg.SetDefaults()
 
 	conns, err := dialDataConns(
-		ctx, logr.Discard(), h.address, tlsConfig, cfg.DataSendWorkers,
+		ctx, logr.Discard(), h.address, tlsConfig, defaultDataConnCount,
 	)
 	if err != nil {
 		h.tb.Fatal(err)
