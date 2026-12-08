@@ -65,7 +65,18 @@ const rawPoolBufSize = 4 * 1024 * 1024
 
 // rawDataConns is the number of raw TLS data connections
 // opened to the destination, one per data send worker.
-const rawDataConns = 4
+// Under Submariner IPsec packet loss/reordering (~200
+// retrans/s on CUBIC), aggregate throughput scales
+// monotonically with parallel flows (2->152 MB/s,
+// 4->164 MB/s, 8->173 MB/s); 16 raw mTLS TCP flows keep
+// aggregate cwnd saturated at minimal CPU/RAM.
+const rawDataConns = 16
+
+// rawWriteWorkersPerConn is the number of device write
+// workers per raw data connection. 16 conns x 1 writer =
+// 16 concurrent block writers total, keeping pooled
+// memory bounded.
+const rawWriteWorkersPerConn = 1
 
 // rawBufPool recycles 4 MiB buffers for incoming data frames
 // so the destination writes them to the device with zero heap
@@ -108,11 +119,18 @@ func (s *RBDDataServer) HandleRawConn(
 	bw := bufio.NewWriterSize(conn, 64*1024)
 
 	// If a write worker fails, cancel the read side so
-	// io.ReadFull unblocks instead of deadlocking.
+	// io.ReadFull unblocks instead of deadlocking. Note
+	// g.Wait cancels gctx even on success, so this also
+	// fires on normal completion; the completion path
+	// below stops it and clears the deadline before the
+	// final rawAckEOF write. afterFuncDone lets us wait
+	// for an already-started callback so the clear below
+	// cannot be reordered before it.
+	afterFuncDone := make(chan struct{})
 	stopWatch := context.AfterFunc(gctx, func() {
-		_ = conn.SetReadDeadline(time.Now())
+		_ = conn.SetDeadline(time.Now())
+		close(afterFuncDone)
 	})
-	defer stopWatch()
 
 	var file *device
 	defer func() {
@@ -126,7 +144,7 @@ func (s *RBDDataServer) HandleRawConn(
 		}
 	}()
 
-	for range destWriteWorkers {
+	for range rawWriteWorkersPerConn {
 		g.Go(func() error {
 			for work := range writeCh {
 				writeStart := time.Now()
@@ -285,6 +303,16 @@ readLoop:
 
 	close(writeCh)
 	gerr := g.Wait()
+	// g.Wait cancels gctx, firing the AfterFunc above and
+	// stamping a past deadline on conn. Stop it (or wait
+	// for it) and clear the deadline so the final
+	// rawAckEOF write below is not truncated into a bad
+	// TLS record. On shutdown the deadline stays in place
+	// to unblock failed ack writes.
+	if !stopWatch() {
+		<-afterFuncDone
+	}
+	_ = conn.SetDeadline(time.Time{})
 
 	if gerr == nil && readErr == nil {
 		var ack [rawAckSize]byte

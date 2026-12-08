@@ -37,6 +37,15 @@ import (
 // TLS gRPC listener.
 const DirectTLSPort = "8081"
 
+// rawHandshakeTimeout bounds the TLS handshake for
+// accepted raw connections so slow or stalled clients
+// cannot hold a handler goroutine forever.
+const rawHandshakeTimeout = 30 * time.Second
+
+// maxRawTLSConns caps the number of concurrent raw
+// TLS connections handled by StartRawTLSListener.
+const maxRawTLSConns = 32
+
 // DirectTLSListener manages a TLS-secured gRPC server
 // for direct (non-stunnel) connections.
 type DirectTLSListener struct {
@@ -142,6 +151,7 @@ func StartRawTLSListener(
 
 	tlsLis := tls.NewListener(tcpLis, tlsConfig)
 	srvCtx, cancel := context.WithCancel(ctx)
+	sem := make(chan struct{}, maxRawTLSConns)
 
 	l := &RawTLSListener{
 		listener: tlsLis,
@@ -164,10 +174,26 @@ func StartRawTLSListener(
 				time.Sleep(10 * time.Millisecond)
 				continue
 			}
+			select {
+			case sem <- struct{}{}:
+			default:
+				// At capacity; drop the connection
+				// rather than queue unbounded goroutines.
+				_ = conn.Close()
+				continue
+			}
 			l.wg.Add(1)
 			go func() {
 				defer l.wg.Done()
+				defer func() { <-sem }()
 				defer func() { _ = conn.Close() }()
+				if tlsConn, ok := conn.(*tls.Conn); ok {
+					_ = conn.SetDeadline(time.Now().Add(rawHandshakeTimeout))
+					if err := tlsConn.HandshakeContext(srvCtx); err != nil {
+						return
+					}
+					_ = conn.SetDeadline(time.Time{})
+				}
 				handler(srvCtx, conn)
 			}()
 		}
