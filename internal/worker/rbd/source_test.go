@@ -384,15 +384,18 @@ func TestRawTransport_RoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Dial 2 conns explicitly: rawDataConns is 1 in
+	// production, but this test verifies round-robin
+	// distribution across connections.
 	conns, err := dialRawDataConns(
-		ctx, logr.Discard(), address, tlsConfig, rawDataConns,
+		ctx, logr.Discard(), address, tlsConfig, 2,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer closeRawDataConns(conns)
-	if len(conns) != rawDataConns {
-		t.Fatalf("expected %d conns, got %d", rawDataConns, len(conns))
+	if len(conns) != 2 {
+		t.Fatalf("expected %d conns, got %d", 2, len(conns))
 	}
 
 	factory := rawStreamFactory(conns)

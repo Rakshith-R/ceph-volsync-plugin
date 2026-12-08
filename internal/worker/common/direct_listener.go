@@ -40,7 +40,7 @@ const DirectTLSPort = "8081"
 // rawHandshakeTimeout bounds the TLS handshake for
 // accepted raw connections so slow or stalled clients
 // cannot hold a handler goroutine forever.
-const rawHandshakeTimeout = 30 * time.Second
+const rawHandshakeTimeout = 10 * time.Second
 
 // maxRawTLSConns caps the number of concurrent raw
 // TLS connections handled by StartRawTLSListener.
@@ -151,7 +151,11 @@ func StartRawTLSListener(
 
 	tlsLis := tls.NewListener(tcpLis, tlsConfig)
 	srvCtx, cancel := context.WithCancel(ctx)
-	sem := make(chan struct{}, maxRawTLSConns)
+	// handshakeSem bounds concurrent in-flight TLS
+	// handshakes; authSem bounds authenticated
+	// connections being handled.
+	handshakeSem := make(chan struct{}, maxRawTLSConns)
+	authSem := make(chan struct{}, maxRawTLSConns)
 
 	l := &RawTLSListener{
 		listener: tlsLis,
@@ -175,7 +179,7 @@ func StartRawTLSListener(
 				continue
 			}
 			select {
-			case sem <- struct{}{}:
+			case handshakeSem <- struct{}{}:
 			default:
 				// At capacity; drop the connection
 				// rather than queue unbounded goroutines.
@@ -185,15 +189,26 @@ func StartRawTLSListener(
 			l.wg.Add(1)
 			go func() {
 				defer l.wg.Done()
-				defer func() { <-sem }()
 				defer func() { _ = conn.Close() }()
 				if tlsConn, ok := conn.(*tls.Conn); ok {
 					_ = conn.SetDeadline(time.Now().Add(rawHandshakeTimeout))
-					if err := tlsConn.HandshakeContext(srvCtx); err != nil {
+					err := tlsConn.HandshakeContext(srvCtx)
+					_ = conn.SetDeadline(time.Time{})
+					<-handshakeSem
+					if err != nil {
 						return
 					}
-					_ = conn.SetDeadline(time.Time{})
+				} else {
+					<-handshakeSem
 				}
+				select {
+				case authSem <- struct{}{}:
+				default:
+					// At capacity; drop the connection
+					// rather than queue unbounded handlers.
+					return
+				}
+				defer func() { <-authSem }()
 				handler(srvCtx, conn)
 			}()
 		}

@@ -65,18 +65,24 @@ const rawPoolBufSize = 4 * 1024 * 1024
 
 // rawDataConns is the number of raw TLS data connections
 // opened to the destination, one per data send worker.
-// Under Submariner IPsec packet loss/reordering (~200
-// retrans/s on CUBIC), aggregate throughput scales
-// monotonically with parallel flows (2->152 MB/s,
-// 4->164 MB/s, 8->173 MB/s); 16 raw mTLS TCP flows keep
-// aggregate cwnd saturated at minimal CPU/RAM.
-const rawDataConns = 16
+// A single raw mTLS TCP flow eliminates multi-flow CUBIC
+// collision and reordering over Submariner's single
+// Libreswan IPsec SA: netperf 1-stream reached 276 MB/s
+// vs 250 MB/s multi-stream, while 4-16 CUBIC flows hit
+// ~200 retrans/s with reordering=61. One TLS 1.3
+// AES-GCM goroutine exceeds 2 GB/s on AES-NI hardware,
+// so a single connection is not CPU bound.
+const rawDataConns = 1
 
 // rawWriteWorkersPerConn is the number of device write
-// workers per raw data connection. 16 conns x 1 writer =
-// 16 concurrent block writers total, keeping pooled
-// memory bounded.
-const rawWriteWorkersPerConn = 1
+// workers per raw data connection. The single raw conn
+// fans out disk writes across 8 concurrent writers.
+const rawWriteWorkersPerConn = 8
+
+// rawWriteQueueDepth is the buffer size of the per-conn
+// write channel. It keeps network receive completely
+// decoupled from disk writes.
+const rawWriteQueueDepth = 16
 
 // rawBufPool recycles 4 MiB buffers for incoming data frames
 // so the destination writes them to the device with zero heap
@@ -114,7 +120,7 @@ func (s *RBDDataServer) HandleRawConn(
 	var totalBytes, blocks atomic.Int64
 
 	g, gctx := errgroup.WithContext(ctx)
-	writeCh := make(chan rawBlockWork, destWriteQueueDepth)
+	writeCh := make(chan rawBlockWork, rawWriteQueueDepth)
 	var sendMu sync.Mutex
 	bw := bufio.NewWriterSize(conn, 64*1024)
 
@@ -190,7 +196,7 @@ func (s *RBDDataServer) HandleRawConn(
 	}
 
 	var readErr error
-	br := bufio.NewReaderSize(conn, 256*1024)
+	br := bufio.NewReaderSize(conn, 1024*1024)
 readLoop:
 	for {
 		readStart := time.Now()
@@ -495,7 +501,7 @@ func rawStreamFactory(conns []*tls.Conn) pipeline.StreamFactory {
 		conn := conns[i]
 		return &rawWriteStream{
 			conn: conn,
-			bw:   bufio.NewWriterSize(conn, 256*1024),
+			bw:   bufio.NewWriterSize(conn, 1024*1024),
 			br:   bufio.NewReaderSize(conn, 64*1024),
 		}, nil
 	}
