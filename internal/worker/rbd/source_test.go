@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/sys/unix"
 
 	apiv1 "github.com/RamenDR/ceph-volsync-plugin/internal/proto/api/v1"
 	"github.com/RamenDR/ceph-volsync-plugin/internal/worker/common"
@@ -384,7 +385,7 @@ func TestRawTransport_RoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Dial 2 conns explicitly: rawDataConns is 1 in
+	// Dial 2 conns explicitly: rawDataConns is 8 in
 	// production, but this test verifies round-robin
 	// distribution across connections.
 	conns, err := dialRawDataConns(
@@ -518,5 +519,96 @@ func TestRawTransport_DialRefused(t *testing.T) {
 		ctx, logr.Discard(), address, tlsConfig, 2,
 	); err == nil {
 		t.Fatal("expected dial error, got nil")
+	}
+}
+
+// TestRawTransport_DialWithPacing verifies that
+// dialRawDataConns succeeds on loopback with
+// SO_MAX_PACING_RATE enabled and that the kernel accepts
+// the configured pacing rate on a loopback TCP socket.
+func TestRawTransport_DialWithPacing(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	handler := &recordingRawHandler{}
+	syncServer := common.NewSyncServer(nil, nil, nil)
+	certHandler := &common.CertExchangeHandler{
+		ServerCtx:      ctx,
+		SyncServer:     syncServer,
+		RawConnHandler: handler.handle,
+	}
+	syncServer.SetCertHandler(certHandler)
+	t.Cleanup(syncServer.StopDirectTLS)
+
+	clientCert, err := common.GenerateEphemeralCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := certHandler.ExchangeCerts(ctx, &apiv1.ExchangeCertsRequest{
+		ClientCertPem: clientCert.CertPEM,
+	})
+	if errors.Is(err, syscall.EADDRINUSE) {
+		t.Skipf("direct TLS port unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := net.JoinHostPort(
+		"127.0.0.1", strconv.Itoa(int(resp.DirectTlsPort)),
+	)
+	tlsConfig, err := common.NewClientTLSConfig(clientCert, resp.ServerCertPem)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	conns, err := dialRawDataConns(
+		ctx, logr.Discard(), address, tlsConfig, rawDataConns,
+	)
+	if err != nil {
+		t.Fatalf("dialRawDataConns with pacing: %v", err)
+	}
+	defer closeRawDataConns(conns)
+	if len(conns) != rawDataConns {
+		t.Fatalf("expected %d conns, got %d", rawDataConns, len(conns))
+	}
+
+	// Verify the kernel accepts SO_MAX_PACING_RATE with the
+	// configured value on a loopback TCP socket.
+	rawConn, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rawConn.Close() }()
+	tcpConn, ok := rawConn.(*net.TCPConn)
+	if !ok {
+		t.Fatal("expected *net.TCPConn")
+	}
+	rc, err := tcpConn.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sockErr error
+	var got int
+	if err := rc.Control(func(fd uintptr) {
+		sockErr = unix.SetsockoptInt(
+			int(fd), unix.SOL_SOCKET, unix.SO_MAX_PACING_RATE,
+			int(rawMaxPacingRatePerConn), //nolint:gosec // G115: value fits in int32/u32
+		)
+		if sockErr == nil {
+			got, sockErr = unix.GetsockoptInt(
+				int(fd), unix.SOL_SOCKET, unix.SO_MAX_PACING_RATE,
+			)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if sockErr != nil {
+		t.Fatalf("SO_MAX_PACING_RATE set/get: %v", sockErr)
+	}
+	if uint64(got) != rawMaxPacingRatePerConn {
+		t.Fatalf(
+			"SO_MAX_PACING_RATE = %d, want %d",
+			uint64(got), rawMaxPacingRatePerConn,
+		)
 	}
 }

@@ -34,6 +34,8 @@ import (
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 
+	"golang.org/x/sys/unix"
+
 	apiv1 "github.com/RamenDR/ceph-volsync-plugin/internal/proto/api/v1"
 	"github.com/RamenDR/ceph-volsync-plugin/internal/worker/common"
 	"github.com/RamenDR/ceph-volsync-plugin/internal/worker/pipeline"
@@ -65,19 +67,22 @@ const rawPoolBufSize = 4 * 1024 * 1024
 
 // rawDataConns is the number of raw TLS data connections
 // opened to the destination, one per data send worker.
-// A single raw mTLS TCP flow eliminates multi-flow CUBIC
-// collision and reordering over Submariner's single
-// Libreswan IPsec SA: netperf 1-stream reached 276 MB/s
-// vs 250 MB/s multi-stream, while 4-16 CUBIC flows hit
-// ~200 retrans/s with reordering=61. One TLS 1.3
-// AES-GCM goroutine exceeds 2 GB/s on AES-NI hardware,
-// so a single connection is not CPU bound.
-const rawDataConns = 1
+// Sweet spot under CUBIC loss: 8 flows limit each loss to
+// ~3.75% cwnd cut without 16-flow burst collision.
+const rawDataConns = 8
 
 // rawWriteWorkersPerConn is the number of device write
-// workers per raw data connection. The single raw conn
-// fans out disk writes across 8 concurrent writers.
-const rawWriteWorkersPerConn = 8
+// workers per raw data connection. 8 conns x 2 writers =
+// 16 concurrent block writers total.
+const rawWriteWorkersPerConn = 2
+
+// rawMaxPacingRatePerConn is the per-connection pacing rate
+// applied via SO_MAX_PACING_RATE. 30 MiB/s per conn x 8 conns
+// = 240 MiB/s aggregate. Setting SO_MAX_PACING_RATE activates
+// kernel internal TCP pacing (SK_PACING_NEEDED) without
+// requiring the fq qdisc or privileges, eliminating line-rate
+// micro-bursts that overflow the Submariner IPsec gateway queue.
+const rawMaxPacingRatePerConn uint64 = 30 * 1024 * 1024
 
 // rawWriteQueueDepth is the buffer size of the per-conn
 // write channel. It keeps network receive completely
@@ -356,6 +361,7 @@ func dialRawDataConns(
 	address string, tlsConfig *tls.Config, n int,
 ) ([]*tls.Conn, error) {
 	conns := make([]*tls.Conn, n)
+	var pacingSet atomic.Int64
 	g, gctx := errgroup.WithContext(ctx)
 	for i := range n {
 		g.Go(func() error {
@@ -367,6 +373,31 @@ func dialRawDataConns(
 			}
 			if tcpConn, ok := rawConn.(*net.TCPConn); ok {
 				_ = tcpConn.SetNoDelay(true)
+				// SO_MAX_PACING_RATE reads an int/u32 in the
+				// kernel (net/core/sock.c), so SetsockoptInt is
+				// the correct fit; 30*1024*1024 fits in u32.
+				var sockErr error
+				if rc, err := tcpConn.SyscallConn(); err == nil {
+					if cerr := rc.Control(func(fd uintptr) {
+						sockErr = unix.SetsockoptInt(
+							int(fd), unix.SOL_SOCKET,
+							unix.SO_MAX_PACING_RATE,
+							int(rawMaxPacingRatePerConn), //nolint:gosec // G115: value fits in int32/u32
+						)
+					}); cerr != nil {
+						sockErr = cerr
+					}
+				} else {
+					sockErr = err
+				}
+				if sockErr != nil {
+					logger.V(1).Info(
+						"Failed to set SO_MAX_PACING_RATE",
+						"error", sockErr,
+					)
+				} else {
+					pacingSet.Add(1)
+				}
 			}
 			tlsConn := tls.Client(rawConn, tlsConfig)
 			if err := tlsConn.HandshakeContext(gctx); err != nil {
@@ -387,6 +418,8 @@ func dialRawDataConns(
 		"Opened raw data conns",
 		"address", address,
 		"count", n,
+		"pacingRateBytesPerSec", rawMaxPacingRatePerConn,
+		"pacingEnabledConns", pacingSet.Load(),
 	)
 	return conns, nil
 }
