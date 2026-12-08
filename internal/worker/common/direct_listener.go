@@ -47,19 +47,23 @@ type DirectTLSListener struct {
 // StartDirectTLSListener creates a TLS gRPC server on
 // DirectTLSPort, registers SyncService and VersionService,
 // and starts serving in a background goroutine.
+// Additional server options are applied after the
+// defaults and so override them.
 func StartDirectTLSListener(
 	_ context.Context,
 	tlsConfig *tls.Config,
 	syncServer *SyncServer,
 	opts ...grpc.ServerOption,
 ) (*DirectTLSListener, error) {
-	opts = append(opts,
+	serverOpts := make([]grpc.ServerOption, 0, 4+len(opts))
+	serverOpts = append(serverOpts,
 		grpc.Creds(credentials.NewTLS(tlsConfig)),
 		grpc.MaxRecvMsgSize(MaxGRPCMessageSize),
 		grpc.WriteBufferSize(16*1024*1024),
 		grpc.ReadBufferSize(16*1024*1024),
 	)
-	grpcServer := grpc.NewServer(opts...)
+	serverOpts = append(serverOpts, opts...)
+	grpcServer := grpc.NewServer(serverOpts...)
 
 	versionServer := &VersionServer{Version: "v1.0.0"}
 	versionv1.RegisterVersionServiceServer(grpcServer, versionServer)
@@ -121,6 +125,10 @@ type CertExchangeHandler struct {
 	directListener *DirectTLSListener
 	pinnedClientFP [sha256.Size]byte
 	SyncServer     *SyncServer
+	// ServerOptions are extra gRPC server options for
+	// the direct TLS listener. They override the
+	// listener defaults.
+	ServerOptions []grpc.ServerOption
 }
 
 // ExchangeCerts generates an ephemeral server certificate,
@@ -162,7 +170,9 @@ func (h *CertExchangeHandler) ExchangeCerts(
 	}
 
 	// Use the long-lived server context, not the per-RPC ctx.
-	dl, err := StartDirectTLSListener(h.ServerCtx, tlsConfig, h.SyncServer)
+	dl, err := StartDirectTLSListener(
+		h.ServerCtx, tlsConfig, h.SyncServer, h.ServerOptions...,
+	)
 	if err != nil {
 		return nil, fmt.Errorf("start direct TLS listener: %w", err)
 	}

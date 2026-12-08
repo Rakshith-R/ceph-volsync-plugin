@@ -125,18 +125,23 @@ func versionHandshake(
 
 // ConnectDirectTLS establishes a gRPC connection over
 // native TLS using the provided config for mTLS with
-// fingerprint pinning.
+// fingerprint pinning. Additional dial options are
+// applied after the defaults and so override them.
 func ConnectDirectTLS(
 	ctx context.Context, logger logr.Logger,
 	address string, tlsConfig *tls.Config,
+	opts ...grpc.DialOption,
 ) (*grpc.ClientConn, error) {
 	creds := credentials.NewTLS(tlsConfig)
-	conn, err := grpc.NewClient(address,
+	dialOpts := make([]grpc.DialOption, 0, 4+len(opts))
+	dialOpts = append(dialOpts,
 		grpc.WithTransportCredentials(creds),
 		grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(MaxGRPCMessageSize)),
 		grpc.WithWriteBufferSize(16*1024*1024),
 		grpc.WithReadBufferSize(16*1024*1024),
 	)
+	dialOpts = append(dialOpts, opts...)
+	conn, err := grpc.NewClient(address, dialOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("direct TLS dial %s: %w", address, err)
 	}

@@ -36,7 +36,12 @@ func TestWriteBlocks_Uncompressed(t *testing.T) {
 
 	data := []byte("raw block data!!")
 	srv := &RBDDataServer{logger: logr.Discard(), devicePath: f.Name()}
-	err = srv.writeBlocks(f, &apiv1.WriteRequest{
+	dev, err := openDevice(f.Name(), os.O_RDWR, &srv.ioMu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dev.close() }()
+	err = srv.writeBlocks(dev, &apiv1.WriteRequest{
 		Blocks: []*apiv1.ChangedBlock{{
 			Offset: 0, Length: uint64(len(data)), Data: data,
 		}},
@@ -75,7 +80,12 @@ func TestWriteBlocks_ZeroBlockFallocate(t *testing.T) {
 	}
 
 	srv := &RBDDataServer{logger: logr.Discard(), devicePath: f.Name()}
-	err = srv.writeBlocks(f, &apiv1.WriteRequest{
+	dev, err := openDevice(f.Name(), os.O_RDWR, &srv.ioMu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dev.close() }()
+	err = srv.writeBlocks(dev, &apiv1.WriteRequest{
 		Blocks: []*apiv1.ChangedBlock{{
 			Offset: 0, Length: 512, IsZero: true,
 		}},

@@ -16,16 +16,27 @@ limitations under the License.
 
 package common
 
-import "os"
+import (
+	"bytes"
+	"os"
+)
+
+// zeroBlock is the reference block IsAllZero compares
+// against.
+var zeroBlock [4096]byte
 
 // IsAllZero checks if a byte slice contains only zeros.
+// It compares block-wise against a zero block so the
+// scan uses the vectorized bytes.Equal instead of a
+// byte-at-a-time loop.
 func IsAllZero(data []byte) bool {
-	for _, b := range data {
-		if b != 0 {
+	for len(data) > len(zeroBlock) {
+		if !bytes.Equal(data[:len(zeroBlock)], zeroBlock[:]) {
 			return false
 		}
+		data = data[len(zeroBlock):]
 	}
-	return true
+	return bytes.Equal(data, zeroBlock[:len(data)])
 }
 
 const zeroBufSize = 1 << 20 // 1 MB

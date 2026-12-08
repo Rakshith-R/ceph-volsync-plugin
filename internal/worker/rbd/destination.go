@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 
 	"github.com/go-logr/logr"
 	"google.golang.org/grpc"
@@ -53,21 +54,37 @@ func NewDestinationWorker(
 
 // Run starts the RBD destination worker.
 func (w *DestinationWorker) Run(ctx context.Context) error {
+	return w.BaseDestinationWorker.Run(
+		ctx, newSyncServer(ctx, w.Logger, constant.DevicePath),
+	)
+}
+
+// newSyncServer builds the SyncServer that writes to
+// the block device at devicePath.
+func newSyncServer(
+	ctx context.Context, logger logr.Logger, devicePath string,
+) *common.SyncServer {
 	dataServer := &RBDDataServer{
-		logger:     w.Logger,
-		devicePath: constant.DevicePath,
+		logger:     logger,
+		devicePath: devicePath,
 	}
 	commitServer := &RBDCommitServer{
-		logger:     w.Logger,
-		devicePath: constant.DevicePath,
+		logger:     logger,
+		devicePath: devicePath,
 	}
 	syncServer := common.NewSyncServer(dataServer, dataServer, commitServer)
 	certHandler := &common.CertExchangeHandler{
 		ServerCtx:  ctx,
 		SyncServer: syncServer,
+		// The source opens one connection per data
+		// stream; keep the per-connection buffers small.
+		ServerOptions: []grpc.ServerOption{
+			grpc.WriteBufferSize(dataConnBufferSize),
+			grpc.ReadBufferSize(dataConnBufferSize),
+		},
 	}
 	syncServer.SetCertHandler(certHandler)
-	return w.BaseDestinationWorker.Run(ctx, syncServer)
+	return syncServer
 }
 
 // RBDDataServer implements WriteHandler and
@@ -75,30 +92,34 @@ func (w *DestinationWorker) Run(ctx context.Context) error {
 type RBDDataServer struct {
 	logger     logr.Logger
 	devicePath string
+	// ioMu is shared by the device handles of all Write
+	// streams; see device.mu.
+	ioMu sync.RWMutex
 }
 
 // Write handles a bidi-streaming RPC for writing to
 // a block device. The block device is opened lazily on
 // the first WriteRequest and kept open across all
-// writes. After each batch, acknowledged request IDs
-// are sent back to the source.
+// writes. Writes bypass the page cache when the device
+// supports direct I/O. After each batch, acknowledged
+// request IDs are sent back to the source.
 func (s *RBDDataServer) Write(
 	stream grpc.BidiStreamingServer[
 		apiv1.WriteRequest, apiv1.WriteResponse,
 	],
 ) (err error) {
-	var file *os.File
+	var file *device
 
 	defer func() {
 		if file != nil {
-			if serr := file.Sync(); serr != nil && err == nil {
+			if serr := file.sync(); serr != nil && err == nil {
 				err = fmt.Errorf(
 					"failed to sync block device "+
 						"%s: %w",
 					s.devicePath, serr,
 				)
 			}
-			if cerr := file.Close(); cerr != nil && err == nil {
+			if cerr := file.close(); cerr != nil && err == nil {
 				err = fmt.Errorf(
 					"failed to close block device "+
 						"%s: %w",
@@ -118,8 +139,8 @@ func (s *RBDDataServer) Write(
 		}
 
 		if file == nil {
-			file, err = os.OpenFile(
-				s.devicePath, os.O_RDWR, 0,
+			file, err = openDevice(
+				s.devicePath, os.O_RDWR, &s.ioMu,
 			)
 			if err != nil {
 				return fmt.Errorf(
@@ -128,6 +149,10 @@ func (s *RBDDataServer) Write(
 					s.devicePath, err,
 				)
 			}
+			s.logger.V(1).Info(
+				"Opened block device",
+				"directIO", file.isDirect(),
+			)
 		}
 
 		if err := s.writeBlocks(
@@ -233,11 +258,11 @@ func (s *RBDCommitServer) Commit(
 // writeBlocks writes a batch of changed blocks to
 // the block device.
 func (s *RBDDataServer) writeBlocks(
-	file *os.File, req *apiv1.WriteRequest,
+	file *device, req *apiv1.WriteRequest,
 ) error {
 	for i, block := range req.Blocks {
 		if block.IsZero {
-			if err := zeroRange(file, int64(block.Offset), int64(block.Length)); err != nil { //nolint:gosec // G115: value within safe range
+			if err := file.zeroRange(int64(block.Offset), int64(block.Length)); err != nil { //nolint:gosec // G115: value within safe range
 				s.logger.Error(
 					err, "Failed to zero range",
 					"offset", block.Offset,
@@ -255,7 +280,7 @@ func (s *RBDDataServer) writeBlocks(
 				"length", block.Length,
 			)
 		} else {
-			if _, err := file.WriteAt(
+			if err := file.writeAt(
 				block.Data, int64(block.Offset), //nolint:gosec // G115: value within safe range
 			); err != nil {
 				s.logger.Error(

@@ -18,12 +18,13 @@ package rbd
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"runtime"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -38,6 +39,12 @@ import (
 	"github.com/RamenDR/ceph-volsync-plugin/internal/worker/constant"
 	"github.com/RamenDR/ceph-volsync-plugin/internal/worker/pipeline"
 )
+
+// dataConnBufferSize is the gRPC transport read and
+// write buffer size of each direct TLS data connection.
+// Throughput does not improve with larger buffers, and
+// every connection holds its own pair.
+const dataConnBufferSize = 1024 * 1024
 
 // SourceWorker represents an RBD source worker
 // instance.
@@ -132,14 +139,18 @@ func (w *SourceWorker) Sync(
 	}
 	defer func() { _ = iter.Close() }()
 
-	device, err := os.Open(constant.DevicePath)
+	device, err := openDevice(constant.DevicePath, os.O_RDONLY, nil)
 	if err != nil {
 		return fmt.Errorf(
 			"failed to open %s: %w",
 			constant.DevicePath, err,
 		)
 	}
-	defer func() { _ = device.Close() }()
+	defer func() { _ = device.close() }()
+	w.Logger.Info(
+		"Opened source device",
+		"directIO", device.isDirect(),
+	)
 
 	// Exchange certs over stunnel
 	syncClient := apiv1.NewSyncServiceClient(conn)
@@ -159,35 +170,103 @@ func (w *SourceWorker) Sync(
 	}
 	destAddr := os.Getenv(constant.EnvDestinationAddress)
 	directAddr := net.JoinHostPort(destAddr, strconv.Itoa(int(resp.DirectTlsPort)))
-	dataConn, err := common.ConnectDirectTLS(ctx, w.Logger, directAddr, tlsConfig)
+
+	cfg := pipeline.Config{ReadWorkers: 16, MaxWindow: 256}
+	cfg.SetDefaults()
+
+	dataConns, err := dialDataConns(
+		ctx, w.Logger, directAddr, tlsConfig, cfg.DataSendWorkers,
+	)
 	if err != nil {
 		return fmt.Errorf("direct TLS connect: %w", err)
 	}
-	defer func() { _ = dataConn.Close() }()
+	defer closeDataConns(dataConns)
 
-	dataSyncClient := apiv1.NewSyncServiceClient(dataConn)
+	if err := w.transferBlocks(
+		ctx, cfg, dataConns,
+		&rbdDiffIterWrapper{iter: iter}, device,
+		volSize, sc.fromSnapID == 0,
+	); err != nil {
+		return err
+	}
 
-	newStream := func(
+	return w.closeAndSignalDone(ctx, dataConns[0])
+}
+
+// dialDataConns opens n direct TLS connections to the
+// destination. A gRPC connection multiplexes all of its
+// streams over one TCP connection, which a single
+// goroutine encrypts and writes; the data streams are
+// therefore spread over several connections so they
+// are neither limited to one CPU core nor to the
+// throughput of one TCP flow.
+func dialDataConns(
+	ctx context.Context, logger logr.Logger,
+	address string, tlsConfig *tls.Config, n int,
+) ([]*grpc.ClientConn, error) {
+	conns := make([]*grpc.ClientConn, 0, n)
+	for range n {
+		conn, err := common.ConnectDirectTLS(
+			ctx, logger, address, tlsConfig,
+			grpc.WithWriteBufferSize(dataConnBufferSize),
+			grpc.WithReadBufferSize(dataConnBufferSize),
+		)
+		if err != nil {
+			closeDataConns(conns)
+			return nil, err
+		}
+		conns = append(conns, conn)
+	}
+	return conns, nil
+}
+
+func closeDataConns(conns []*grpc.ClientConn) {
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+}
+
+// dataStreamFactory returns a StreamFactory that opens
+// Write streams on conns in round-robin order.
+func dataStreamFactory(
+	conns []*grpc.ClientConn,
+) pipeline.StreamFactory {
+	var next atomic.Uint64
+	return func(
 		ctx context.Context,
 	) (grpc.BidiStreamingClient[
 		apiv1.WriteRequest, apiv1.WriteResponse,
 	], error) {
-		return dataSyncClient.Write(ctx)
+		i := (next.Add(1) - 1) % uint64(len(conns))
+		return apiv1.NewSyncServiceClient(conns[i]).Write(ctx)
 	}
-	cfg := pipeline.Config{ReadWorkers: 16, MaxWindow: 256}
-	cfg.SetDefaults()
+}
 
+// transferBlocks runs the pipeline for the blocks
+// reported by iter, waits for the destination to
+// acknowledge all of them and commits the device.
+func (w *SourceWorker) transferBlocks(
+	ctx context.Context,
+	cfg pipeline.Config,
+	dataConns []*grpc.ClientConn,
+	iter diffIterator,
+	device *device,
+	volSize uint64,
+	isFullDiff bool,
+) error {
 	win := pipeline.NewWindowSemaphore(cfg.MaxWindow)
 	adapter := &rbdIterAdapter{
-		iter:       &rbdDiffIterWrapper{iter: iter},
+		iter:       iter,
 		totalSize:  int64(volSize), //nolint:gosec // G115: volume size within range
 		chunkSize:  cfg.ChunkSize,
-		isFullDiff: sc.fromSnapID == 0,
+		isFullDiff: isFullDiff,
 	}
 
 	p := pipeline.New(cfg)
-	reader := &fileDataReader{file: device}
-	if err := p.Run(ctx, adapter, reader, newStream, win); err != nil {
+	reader := &deviceDataReader{device: device}
+	if err := p.Run(
+		ctx, adapter, reader, dataStreamFactory(dataConns), win,
+	); err != nil {
 		return err
 	}
 
@@ -203,7 +282,7 @@ func (w *SourceWorker) Sync(
 			"No changed blocks in diff," +
 				" skipping commit",
 		)
-		return w.closeAndSignalDone(ctx, dataConn)
+		return nil
 	}
 	lastReqID--
 	for !win.IsReleased(lastReqID) {
@@ -218,7 +297,9 @@ func (w *SourceWorker) Sync(
 	}
 
 	// Send commit for the device
-	commitStream, err := dataSyncClient.Commit(ctx)
+	commitStream, err := apiv1.NewSyncServiceClient(
+		dataConns[0],
+	).Commit(ctx)
 	if err != nil {
 		return fmt.Errorf("open commit stream: %w", err)
 	}
@@ -235,7 +316,7 @@ func (w *SourceWorker) Sync(
 	}
 	_ = commitStream.CloseSend()
 
-	return w.closeAndSignalDone(ctx, dataConn)
+	return nil
 }
 
 // resolveSourceConfig reads environment variables,
@@ -632,23 +713,18 @@ func (a *rbdIterAdapter) Close() error {
 	return a.iter.Close()
 }
 
-// fileDataReader adapts os.File to pipeline.DataReader.
-type fileDataReader struct {
-	file *os.File
+// deviceDataReader adapts device to pipeline.DataReader.
+type deviceDataReader struct {
+	device *device
 }
 
-func (f *fileDataReader) ReadAt(
+func (r *deviceDataReader) ReadAt(
 	_ string, offset, length int64,
 ) ([]byte, error) {
-	data := make([]byte, length)
-	n, err := f.file.ReadAt(data, offset)
-	if err != nil && err != io.EOF {
-		return nil, fmt.Errorf("pread at offset %d: %w", offset, err)
-	}
-	return data[:n], nil
+	return r.device.readAt(offset, length)
 }
 
-func (f *fileDataReader) CloseFile(_ string) error {
+func (r *deviceDataReader) CloseFile(_ string) error {
 	return nil
 }
 

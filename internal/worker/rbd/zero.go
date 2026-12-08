@@ -25,10 +25,9 @@ import (
 	"github.com/RamenDR/ceph-volsync-plugin/internal/worker/common"
 )
 
-// zeroRange zeroes length bytes at offset on a block
-// device using the BLKZEROOUT ioctl. Falls back to
-// writing zeros if the ioctl is not supported.
-func zeroRange(f *os.File, offset, length int64) error {
+// blkZeroOut zeroes length bytes at offset on a block
+// device using the BLKZEROOUT ioctl.
+func blkZeroOut(f *os.File, offset, length int64) error {
 	r := [2]uint64{uint64(offset), uint64(length)} //nolint:gosec // G115
 	_, _, errno := unix.Syscall(
 		unix.SYS_IOCTL,
@@ -36,7 +35,17 @@ func zeroRange(f *os.File, offset, length int64) error {
 		unix.BLKZEROOUT,
 		uintptr(unsafe.Pointer(&r[0])), //nolint:gosec // G103: unsafe pointer required for syscall fallocate
 	)
-	if errno == 0 {
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// zeroRange zeroes length bytes at offset on a block
+// device using the BLKZEROOUT ioctl. Falls back to
+// writing zeros if the ioctl is not supported.
+func zeroRange(f *os.File, offset, length int64) error {
+	if err := blkZeroOut(f, offset, length); err == nil {
 		return nil
 	}
 	return common.WriteZeros(f, offset, length)
