@@ -100,9 +100,8 @@ type RBDDataServer struct {
 // Write handles a bidi-streaming RPC for writing to
 // a block device. The block device is opened lazily on
 // the first WriteRequest and kept open across all
-// writes. Writes bypass the page cache when the device
-// supports direct I/O. After each batch, acknowledged
-// request IDs are sent back to the source.
+// writes. After each batch, acknowledged request IDs
+// are sent back to the source.
 func (s *RBDDataServer) Write(
 	stream grpc.BidiStreamingServer[
 		apiv1.WriteRequest, apiv1.WriteResponse,

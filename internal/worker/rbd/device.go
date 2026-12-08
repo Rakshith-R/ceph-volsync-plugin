@@ -38,6 +38,14 @@ const (
 	zeroChunkSize = 1 << 20
 )
 
+// directIO selects O_DIRECT for aligned requests. It
+// is off by default: bypassing the page cache was
+// faster against a fast OSD but markedly slower against
+// a latency-bound one, where the kernel's asynchronous
+// readahead and writeback keep more requests in flight
+// than the synchronous direct reads and writes do.
+var directIO = false
+
 // zeroChunk returns a shared, read-only, aligned
 // buffer of zeros.
 var zeroChunk = sync.OnceValue(func() []byte {
@@ -45,12 +53,10 @@ var zeroChunk = sync.OnceValue(func() []byte {
 })
 
 // device provides positional I/O on a block device.
-// Requests whose offset and length are multiples of
-// the logical block size bypass the page cache
-// (O_DIRECT), which avoids copying every block through
-// the page cache and keeps it from filling up with
-// data that is only touched once. Other requests, and
-// devices that cannot be opened with O_DIRECT, use
+// With directIO enabled, requests whose offset and
+// length are multiples of the logical block size
+// bypass the page cache (O_DIRECT). Other requests,
+// and devices that cannot be opened with O_DIRECT, use
 // buffered I/O.
 type device struct {
 	// direct is the O_DIRECT handle; nil when the
@@ -71,7 +77,7 @@ type device struct {
 }
 
 // openDevice opens path for buffered and, when
-// supported, direct I/O. mu must be shared by all
+// enabled and supported, direct I/O. mu must be shared by all
 // handles that write to the same device; it may be
 // nil for read-only use.
 func openDevice(
@@ -88,6 +94,10 @@ func openDevice(
 		buffered: buffered,
 		align:    defaultDirectAlign,
 		mu:       mu,
+	}
+
+	if !directIO {
+		return d, nil
 	}
 
 	direct, err := os.OpenFile(path, flag|unix.O_DIRECT, 0) //nolint:gosec // G304: path is the fixed device path

@@ -63,13 +63,24 @@ Adapts `cephrbd.RBDBlockDiffIterator` to `pipeline.BlockIterator` interface.
 - Sets FilePath to constant `/data/rbd-pv`
 - Includes total volume size for metadata
 
-### fileDataReader
+### deviceDataReader
 
-Adapts `os.File` to `pipeline.DataReader` interface for reading from block device.
+Adapts `device` to `pipeline.DataReader` interface for reading from block device.
 
 **Functionality**:
-- Implements ReadAt() using file.ReadAt()
+- Implements ReadAt() using device.readAt()
 - CloseFile() is no-op (device handle managed separately)
+
+### device
+
+Positional I/O on the block device, used by both source and destination.
+
+**Functionality**:
+- Uses buffered I/O by default
+- Direct I/O (`directIO` in `device.go`) is implemented but off: it was faster against a fast OSD and slower against a latency-bound one
+- With direct I/O on, requests aligned to the logical block size bypass the page cache; unaligned requests, and devices without `O_DIRECT` support, use buffered I/O
+- On the destination an unaligned buffered write is flushed before any further direct write is allowed, so the two never race on the same page
+- zeroRange() uses `BLKZEROOUT` and falls back to writing zeros
 
 ## Data Flow
 
@@ -93,6 +104,7 @@ Adapts `os.File` to `pipeline.DataReader` interface for reading from block devic
 4. **Block Diff Iteration**:
    - Create RBDBlockDiffIterator with resolved snapshot IDs
    - Open source block device (/data/rbd-pv)
+   - Open one direct TLS connection per data send worker (a gRPC connection carries all its streams over a single TCP connection)
    - Run pipeline: Iterator → Read → SendData
 
 5. **Commit**:
@@ -171,15 +183,20 @@ When both BASE_SNAPSHOT_HANDLE and TARGET_SNAPSHOT_HANDLE are provided:
 
 ## Block Device Operations
 
-All device operations use standard Go file I/O:
-- **Open**: `os.OpenFile(devicePath, O_RDWR, 0)`
-- **Read**: `file.ReadAt(buffer, offset)`
-- **Write**: `file.WriteAt(buffer, offset)` (via pwrite in writeBlocks)
-- **Sync**: `file.Sync()` for durability
-- **Close**: `file.Close()` to release device handle
+Device operations go through `device`:
+- **Open**: `openDevice(devicePath, flag, mu)`
+- **Read**: `device.readAt(offset, length)`
+- **Write**: `device.writeAt(data, offset)`
+- **Zero**: `device.zeroRange(offset, length)`
+- **Sync**: `device.sync()` for durability
+- **Close**: `device.close()` to release device handles
 
 ## Testing
 
 Unit tests cover:
 - Destination write operations
 - Source iterator adapter (full/incremental diff, zero gaps)
+- End-to-end full and incremental sync over the direct TLS listener (`sync_test.go`)
+
+`BenchmarkSync` in `sync_test.go` measures end-to-end throughput between two
+scratch block devices given in `RBD_BENCH_SRC` and `RBD_BENCH_DST`.

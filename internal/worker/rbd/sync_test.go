@@ -214,6 +214,16 @@ func newTestDevice(t *testing.T, name string, size int64) string {
 // extents. The size is not a multiple of the block
 // size so the last extent is unaligned.
 func TestSync_FullThenIncremental(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		t.Run("directIO="+strconv.FormatBool(direct), func(t *testing.T) {
+			defer func(prev bool) { directIO = prev }(directIO)
+			directIO = direct
+			testSyncFullThenIncremental(t)
+		})
+	}
+}
+
+func testSyncFullThenIncremental(t *testing.T) {
 	const (
 		extentSize = 1 << 20
 		size       = 24*extentSize + 1000
