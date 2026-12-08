@@ -169,7 +169,14 @@ func (d *device) readAt(offset, length int64) ([]byte, error) {
 func (d *device) writeAt(data []byte, offset int64) error {
 	if d.direct == nil {
 		_, err := d.buffered.WriteAt(data, offset)
-		return err
+		if err != nil {
+			return err
+		}
+		// Kick off non-blocking writeback so dirty
+		// pages start flushing while later writes
+		// arrive.
+		_ = unix.SyncFileRange(int(d.buffered.Fd()), offset, int64(len(data)), unix.SYNC_FILE_RANGE_WRITE) //nolint:gosec // G115: fd fits int
+		return nil
 	}
 
 	if d.aligned(offset, int64(len(data))) {

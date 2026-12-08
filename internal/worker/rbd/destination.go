@@ -22,14 +22,25 @@ import (
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 
 	apiv1 "github.com/RamenDR/ceph-volsync-plugin/internal/proto/api/v1"
 	"github.com/RamenDR/ceph-volsync-plugin/internal/worker/common"
 	"github.com/RamenDR/ceph-volsync-plugin/internal/worker/constant"
 )
+
+// destWriteWorkers is the number of goroutines
+// writing blocks from the Write stream concurrently.
+const destWriteWorkers = 2
+
+// destWriteQueueDepth is the buffer size of the
+// channel feeding the write workers.
+const destWriteQueueDepth = 4
 
 // DestinationWorker represents an RBD destination
 // worker instance.
@@ -81,6 +92,8 @@ func newSyncServer(
 		ServerOptions: []grpc.ServerOption{
 			grpc.WriteBufferSize(dataConnBufferSize),
 			grpc.ReadBufferSize(dataConnBufferSize),
+			grpc.InitialWindowSize(dataConnWindowSize),
+			grpc.InitialConnWindowSize(dataConnConnWindowSize),
 		},
 	}
 	syncServer.SetCertHandler(certHandler)
@@ -111,13 +124,6 @@ func (s *RBDDataServer) Write(
 
 	defer func() {
 		if file != nil {
-			if serr := file.sync(); serr != nil && err == nil {
-				err = fmt.Errorf(
-					"failed to sync block device "+
-						"%s: %w",
-					s.devicePath, serr,
-				)
-			}
 			if cerr := file.close(); cerr != nil && err == nil {
 				err = fmt.Errorf(
 					"failed to close block device "+
@@ -128,47 +134,175 @@ func (s *RBDDataServer) Write(
 		}
 	}()
 
-	for {
-		req, err := stream.Recv()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
+	// RBDCommitServer.Commit syncs the block device
+	// once after all streams complete, so writes here
+	// only need to reach the page cache.
+	req, err := stream.Recv()
+	if err == io.EOF {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 
-		if file == nil {
-			file, err = openDevice(
-				s.devicePath, os.O_RDWR, &s.ioMu,
-			)
-			if err != nil {
-				return fmt.Errorf(
-					"failed to open block "+
-						"device %s: %w",
-					s.devicePath, err,
+	file, err = openDevice(
+		s.devicePath, os.O_RDWR, &s.ioMu,
+	)
+	if err != nil {
+		return fmt.Errorf(
+			"failed to open block "+
+				"device %s: %w",
+			s.devicePath, err,
+		)
+	}
+	s.logger.V(1).Info(
+		"Opened block device",
+		"directIO", file.isDirect(),
+	)
+
+	streamStart := time.Now()
+	var recvNs, writeNs, totalBytes, batches atomic.Int64
+
+	// done is closed when Write returns; it lets the detached
+	// receiver goroutine exit instead of blocking forever on
+	// a Send to recvCh nobody reads anymore. A receiver blocked
+	// inside stream.Recv itself is left to unblock on its own;
+	// it does not participate in g.Wait().
+	done := make(chan struct{})
+	defer close(done)
+
+	g, gctx := errgroup.WithContext(stream.Context())
+	writeCh := make(chan *apiv1.WriteRequest, destWriteQueueDepth)
+	var sendMu sync.Mutex
+
+	for range destWriteWorkers {
+		g.Go(func() error {
+			for req := range writeCh {
+				writeStart := time.Now()
+				if err := s.writeBlocks(
+					file, req,
+				); err != nil {
+					return err
+				}
+				writeNs.Add(
+					time.Since(writeStart).Nanoseconds(),
 				)
-			}
-			s.logger.V(1).Info(
-				"Opened block device",
-				"directIO", file.isDirect(),
-			)
-		}
+				var payload int64
+				for _, b := range req.Blocks {
+					payload += int64(len(b.Data))
+				}
+				totalBytes.Add(payload)
+				batches.Add(1)
 
-		if err := s.writeBlocks(
-			file, req,
-		); err != nil {
-			return err
-		}
-
-		ackIDs := collectRequestIDs(req.Blocks)
-		if len(ackIDs) > 0 {
-			if err := stream.Send(
-				&apiv1.WriteResponse{
-					AcknowledgedIds: ackIDs,
-				},
-			); err != nil {
-				return err
+				ackIDs := collectRequestIDs(req.Blocks)
+				if len(ackIDs) > 0 {
+					sendMu.Lock()
+					sendErr := stream.Send(
+						&apiv1.WriteResponse{
+							AcknowledgedIds: ackIDs,
+						},
+					)
+					sendMu.Unlock()
+					if sendErr != nil {
+						return sendErr
+					}
+				}
 			}
+			return nil
+		})
+	}
+
+	recvCh := make(chan recvResult, 1)
+	go recvRequests(stream, recvCh, done, &recvNs)
+
+	recvErr := forwardRequests(gctx, writeCh, recvCh, req)
+	close(writeCh)
+
+	writeErr := g.Wait()
+	if writeErr != nil {
+		return writeErr
+	}
+	if recvErr != nil {
+		return recvErr
+	}
+	s.logger.Info(
+		"Write stream completed",
+		"wallMs", time.Since(streamStart).Milliseconds(),
+		"recvMs", recvNs.Load()/1e6,
+		"writeMs", writeNs.Load()/1e6,
+		"bytes", totalBytes.Load(),
+		"batches", batches.Load(),
+	)
+	return nil
+}
+
+// recvResult carries the outcome of one stream.Recv call.
+type recvResult struct {
+	req *apiv1.WriteRequest
+	err error
+}
+
+// recvRequests is the detached receive loop. It sends each
+// Recv result on recvCh and exits when Recv returns an error
+// (including io.EOF) or when done is closed while it is
+// trying to deliver a result.
+func recvRequests(
+	stream grpc.BidiStreamingServer[
+		apiv1.WriteRequest, apiv1.WriteResponse,
+	],
+	recvCh chan<- recvResult,
+	done <-chan struct{},
+	recvNs *atomic.Int64,
+) {
+	for {
+		recvStart := time.Now()
+		req, err := stream.Recv()
+		recvNs.Add(time.Since(recvStart).Nanoseconds())
+		res := recvResult{req: req, err: err}
+		select {
+		case recvCh <- res:
+			if err != nil {
+				return
+			}
+		case <-done:
+			return
+		}
+	}
+}
+
+// forwardRequests sends first and then every successfully
+// received request to writeCh. It stops when the stream
+// reaches EOF (nil error), when a receive fails (the receive
+// error), or when the writer context is cancelled (nil; the
+// writer error is collected via errgroup.Wait). It does not
+// wait for the detached receiver.
+func forwardRequests(
+	gctx context.Context,
+	writeCh chan<- *apiv1.WriteRequest,
+	recvCh <-chan recvResult,
+	first *apiv1.WriteRequest,
+) error {
+	select {
+	case writeCh <- first:
+	case <-gctx.Done():
+		return nil
+	}
+	for {
+		select {
+		case res := <-recvCh:
+			if res.err == io.EOF {
+				return nil
+			}
+			if res.err != nil {
+				return res.err
+			}
+			select {
+			case writeCh <- res.req:
+			case <-gctx.Done():
+				return nil
+			}
+		case <-gctx.Done():
+			return nil
 		}
 	}
 }

@@ -46,6 +46,14 @@ import (
 // every connection holds its own pair.
 const dataConnBufferSize = 1024 * 1024
 
+// dataConnWindowSize is the per-stream flow-control
+// window of each direct TLS data connection.
+const dataConnWindowSize = 32 * 1024 * 1024
+
+// dataConnConnWindowSize is the per-connection
+// flow-control window of each direct TLS data connection.
+const dataConnConnWindowSize = 64 * 1024 * 1024
+
 // SourceWorker represents an RBD source worker
 // instance.
 type SourceWorker struct {
@@ -210,6 +218,8 @@ func dialDataConns(
 			ctx, logger, address, tlsConfig,
 			grpc.WithWriteBufferSize(dataConnBufferSize),
 			grpc.WithReadBufferSize(dataConnBufferSize),
+			grpc.WithInitialWindowSize(dataConnWindowSize),
+			grpc.WithInitialConnWindowSize(dataConnConnWindowSize),
 		)
 		if err != nil {
 			closeDataConns(conns)
@@ -297,6 +307,7 @@ func (w *SourceWorker) transferBlocks(
 	}
 
 	// Send commit for the device
+	commitStart := time.Now()
 	commitStream, err := apiv1.NewSyncServiceClient(
 		dataConns[0],
 	).Commit(ctx)
@@ -314,6 +325,10 @@ func (w *SourceWorker) transferBlocks(
 	if _, err := commitStream.Recv(); err != nil {
 		return fmt.Errorf("recv commit ack: %w", err)
 	}
+	w.Logger.Info(
+		"Commit completed",
+		"commitMs", time.Since(commitStart).Milliseconds(),
+	)
 	_ = commitStream.CloseSend()
 
 	return nil
