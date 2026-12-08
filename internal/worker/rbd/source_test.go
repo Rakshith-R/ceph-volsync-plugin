@@ -17,7 +17,10 @@ limitations under the License.
 package rbd
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -28,9 +31,6 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/connectivity"
-	"google.golang.org/grpc/peer"
 
 	apiv1 "github.com/RamenDR/ceph-volsync-plugin/internal/proto/api/v1"
 	"github.com/RamenDR/ceph-volsync-plugin/internal/worker/common"
@@ -286,69 +286,79 @@ func TestRbdIterAdapter_EmptyIterFullDiff(t *testing.T) {
 	}
 }
 
-// peerWriteHandler records the peer address of each
-// Write stream it serves, keyed by the RequestId of
-// the messages received, and blocks until the client
-// closes the stream.
-type peerWriteHandler struct {
-	mu    sync.Mutex
-	peers map[uint64]string
+// rawFrame is a decoded raw frame received by the
+// test handler.
+type rawFrame struct {
+	reqID  uint64
+	offset uint64
+	length uint64
+	flags  uint8
+	data   []byte
 }
 
-func (h *peerWriteHandler) Write(
-	stream grpc.BidiStreamingServer[
-		apiv1.WriteRequest, apiv1.WriteResponse,
-	],
-) error {
-	peerAddr := ""
-	if p, ok := peer.FromContext(stream.Context()); ok {
-		peerAddr = p.Addr.String()
-	}
+// recordingRawHandler records raw frames and acks each
+// one with its reqID.
+type recordingRawHandler struct {
+	mu     sync.Mutex
+	frames []rawFrame
+}
+
+func (h *recordingRawHandler) handle(
+	_ context.Context, conn net.Conn,
+) {
+	br := bufio.NewReaderSize(conn, 64*1024)
 	for {
-		req, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
+		var hdr [rawHeaderSize]byte
+		_, err := io.ReadFull(br, hdr[:])
 		if err != nil {
-			return err
+			return
+		}
+		f := rawFrame{
+			reqID:  binary.BigEndian.Uint64(hdr[0:8]),
+			offset: binary.BigEndian.Uint64(hdr[8:16]),
+			length: binary.BigEndian.Uint64(hdr[16:24]),
+			flags:  hdr[24],
+		}
+		if f.flags == rawFlagEOF {
+			var ack [rawAckSize]byte
+			binary.BigEndian.PutUint64(ack[:], rawAckEOF)
+			_, _ = conn.Write(ack[:])
+			return
+		}
+		if f.flags == rawFlagData {
+			f.data = make([]byte, f.length)
+			if _, err := io.ReadFull(br, f.data); err != nil {
+				return
+			}
 		}
 		h.mu.Lock()
-		if h.peers == nil {
-			h.peers = map[uint64]string{}
-		}
-		for _, b := range req.Blocks {
-			h.peers[b.RequestId] = peerAddr
-		}
+		h.frames = append(h.frames, f)
 		h.mu.Unlock()
+
+		var ack [rawAckSize]byte
+		binary.BigEndian.PutUint64(ack[:], f.reqID)
+		if _, err := conn.Write(ack[:]); err != nil {
+			return
+		}
 	}
 }
 
-func (h *peerWriteHandler) peerAddr(id uint64) (string, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	addr, ok := h.peers[id]
-	return addr, ok
-}
-
-func (h *peerWriteHandler) recorded() int {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return len(h.peers)
-}
-
-// TestDialDataConns_PrewarmsAndRoundRobins verifies
-// that dialDataConns with n=2 pre-warms the connections
-// to Ready and that dataStreamFactory opens streams
-// round-robin across the 2 connections.
-func TestDialDataConns_PrewarmsAndRoundRobins(t *testing.T) {
+// TestRawTransport_RoundTrip verifies the raw mTLS TCP
+// data plane over the real StartRawTLSListener: data and
+// zero frames are received intact, every frame is
+// acknowledged, streams round-robin across connections
+// and the client observes io.EOF after the destination
+// closes on the EOF frame.
+func TestRawTransport_RoundTrip(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	handler := &peerWriteHandler{}
-	syncServer := common.NewSyncServer(handler, nil, nil)
+	handler := &recordingRawHandler{}
+	syncServer := common.NewSyncServer(nil, nil, nil)
 	certHandler := &common.CertExchangeHandler{
-		ServerCtx:  ctx,
-		SyncServer: syncServer,
+		ServerCtx:      ctx,
+		SyncServer:     syncServer,
+		RawConnHandler: handler.handle,
 	}
 	syncServer.SetCertHandler(certHandler)
 	t.Cleanup(syncServer.StopDirectTLS)
@@ -374,73 +384,136 @@ func TestDialDataConns_PrewarmsAndRoundRobins(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	conns, err := dialDataConns(
-		ctx, logr.Discard(), address, tlsConfig, defaultDataConnCount,
+	conns, err := dialRawDataConns(
+		ctx, logr.Discard(), address, tlsConfig, rawDataConns,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeDataConns(conns)
-
-	if len(conns) != defaultDataConnCount {
-		t.Fatalf(
-			"expected %d conns, got %d",
-			defaultDataConnCount, len(conns),
-		)
-	}
-	for i, conn := range conns {
-		if state := conn.GetState(); state != connectivity.Ready {
-			t.Errorf("conn %d: state = %v, want Ready", i, state)
-		}
+	defer closeRawDataConns(conns)
+	if len(conns) != rawDataConns {
+		t.Fatalf("expected %d conns, got %d", rawDataConns, len(conns))
 	}
 
-	factory := dataStreamFactory(conns)
-	const streamCount = 4
-	for i := range streamCount {
-		stream, err := factory(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := stream.Send(&apiv1.WriteRequest{
-			Blocks: []*apiv1.ChangedBlock{{
-				RequestId: uint64(100 + i), //nolint:gosec // G115: test ID
-			}},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if err := stream.CloseSend(); err != nil {
-			t.Fatal(err)
-		}
+	factory := rawStreamFactory(conns)
+	stream1, err := factory(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	deadline := time.Now().Add(5 * time.Second)
-	for handler.recorded() < streamCount {
-		if time.Now().After(deadline) {
-			t.Fatalf(
-				"timed out waiting for %d Write messages, got %d",
-				streamCount, handler.recorded(),
-			)
-		}
-		time.Sleep(10 * time.Millisecond)
+	stream2, err := factory(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	peerFor := func(i int) string {
-		t.Helper()
-		addr, ok := handler.peerAddr(uint64(100 + i)) //nolint:gosec // G115: test ID
-		if !ok {
-			t.Fatalf("no peer recorded for request %d", 100+i)
-		}
-		return addr
-	}
-	if peerFor(0) == peerFor(1) {
+	if stream1.(*rawWriteStream).conn == stream2.(*rawWriteStream).conn {
 		t.Fatal("consecutive streams used the same conn")
 	}
-	for i := 2; i < streamCount; i++ {
-		if peerFor(i) != peerFor(i-2) {
-			t.Errorf(
-				"stream %d peer %s, want %s (round-robin)",
-				i, peerFor(i), peerFor(i-2),
-			)
+
+	stream, err := factory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte{0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04}
+	if err := stream.Send(&apiv1.WriteRequest{
+		Blocks: []*apiv1.ChangedBlock{
+			{
+				RequestId: 7,
+				Offset:    0,
+				Length:    uint64(len(data)),
+				Data:      data,
+			},
+			{
+				RequestId: 8,
+				Offset:    4096,
+				Length:    4096,
+				IsZero:    true,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	seen := map[uint64]bool{}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(seen) < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for acks, got %v", seen)
 		}
+		r, err := stream.Recv()
+		if err != nil {
+			t.Fatalf("recv ack: %v", err)
+		}
+		for _, id := range r.AcknowledgedIds {
+			seen[id] = true
+		}
+	}
+
+	if err := stream.CloseSend(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected io.EOF after close, got %v", err)
+	}
+
+	handler.mu.Lock()
+	defer handler.mu.Unlock()
+	if len(handler.frames) != 2 {
+		t.Fatalf("expected 2 frames, got %d", len(handler.frames))
+	}
+	f0 := handler.frames[0]
+	if f0.reqID != 7 || f0.offset != 0 ||
+		f0.length != uint64(len(data)) || f0.flags != rawFlagData ||
+		!bytes.Equal(f0.data, data) {
+		t.Errorf("frame 0 mismatch: %+v", f0)
+	}
+	f1 := handler.frames[1]
+	if f1.reqID != 8 || f1.offset != 4096 ||
+		f1.length != 4096 || f1.flags != rawFlagZero {
+		t.Errorf("frame 1 mismatch: %+v", f1)
+	}
+}
+
+// TestRawTransport_RecvUnexpectedEOF verifies that if the
+// server closes the connection without sending rawAckEOF,
+// rawWriteStream.Recv returns io.ErrUnexpectedEOF instead
+// of io.EOF.
+func TestRawTransport_RecvUnexpectedEOF(t *testing.T) {
+	s := &rawWriteStream{br: bufio.NewReader(bytes.NewReader(nil))}
+	if _, err := s.Recv(); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected io.ErrUnexpectedEOF, got %v", err)
+	}
+}
+
+// TestRawTransport_DialRefused verifies that dialRawDataConns
+// surfaces an error (instead of hanging) when the destination
+// is unreachable.
+func TestRawTransport_DialRefused(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := lis.Addr().String()
+	_ = lis.Close()
+
+	serverCert, err := common.GenerateEphemeralCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientCert, err := common.GenerateEphemeralCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsConfig, err := common.NewClientTLSConfig(
+		clientCert, serverCert.CertPEM,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := dialRawDataConns(
+		ctx, logr.Discard(), address, tlsConfig, 2,
+	); err == nil {
+		t.Fatal("expected dial error, got nil")
 	}
 }

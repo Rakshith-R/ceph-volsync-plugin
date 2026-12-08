@@ -30,6 +30,8 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	apiv1 "github.com/RamenDR/ceph-volsync-plugin/internal/proto/api/v1"
 	"github.com/RamenDR/ceph-volsync-plugin/internal/worker/common"
@@ -37,15 +39,17 @@ import (
 )
 
 // syncHarness runs the production source and
-// destination code paths against each other over the
-// direct TLS listener.
+// destination code paths against each other: raw mTLS
+// TCP for the data plane and a loopback gRPC server
+// for the Commit RPC.
 type syncHarness struct {
-	tb        testing.TB
-	src, dst  string
-	address   string
-	server    *common.SyncServer
-	tlsConfig func() (*common.EphemeralCert, []byte)
-	worker    *SourceWorker
+	tb         testing.TB
+	src, dst   string
+	address    string
+	server     *common.SyncServer
+	tlsConfig  func() (*common.EphemeralCert, []byte)
+	worker     *SourceWorker
+	commitConn *grpc.ClientConn
 }
 
 // newSyncHarness starts the destination server for
@@ -73,6 +77,26 @@ func newSyncHarness(tb testing.TB, src, dst string) *syncHarness {
 	}
 	tb.Cleanup(server.StopDirectTLS)
 
+	// The raw mTLS listener on the direct port serves
+	// only the data plane, so Commit is served by a
+	// loopback gRPC registration of the same SyncServer.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	grpcServer := grpc.NewServer()
+	apiv1.RegisterSyncServiceServer(grpcServer, server)
+	go func() { _ = grpcServer.Serve(lis) }()
+	tb.Cleanup(grpcServer.Stop)
+	commitConn, err := grpc.NewClient(
+		lis.Addr().String(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() { _ = commitConn.Close() })
+
 	return &syncHarness{
 		tb:  tb,
 		src: src,
@@ -84,7 +108,8 @@ func newSyncHarness(tb testing.TB, src, dst string) *syncHarness {
 		tlsConfig: func() (*common.EphemeralCert, []byte) {
 			return clientCert, resp.ServerCertPem
 		},
-		worker: NewSourceWorker(logr.Discard(), common.SourceConfig{}),
+		worker:     NewSourceWorker(logr.Discard(), common.SourceConfig{}),
+		commitConn: commitConn,
 	}
 }
 
@@ -109,19 +134,19 @@ func (h *syncHarness) sync(
 	}
 	defer func() { _ = device.close() }()
 
-	cfg := pipeline.Config{ReadWorkers: 16, MaxWindow: 256, DataBatchMaxBytes: dataBatchMaxBytes}
+	cfg := pipeline.Config{ReadWorkers: 16, DataSendWorkers: rawDataConns, MaxWindow: 256, DataBatchMaxBytes: dataBatchMaxBytes}
 	cfg.SetDefaults()
 
-	conns, err := dialDataConns(
-		ctx, logr.Discard(), h.address, tlsConfig, defaultDataConnCount,
+	rawConns, err := dialRawDataConns(
+		ctx, logr.Discard(), h.address, tlsConfig, cfg.DataSendWorkers,
 	)
 	if err != nil {
 		h.tb.Fatal(err)
 	}
-	defer closeDataConns(conns)
+	defer closeRawDataConns(rawConns)
 
 	if err := h.worker.transferBlocks(
-		ctx, cfg, conns,
+		ctx, cfg, h.commitConn, rawStreamFactory(rawConns),
 		&mockDiffIterator{blocks: extents}, device,
 		uint64(size), isFullDiff, //nolint:gosec // G115: test size
 	); err != nil {

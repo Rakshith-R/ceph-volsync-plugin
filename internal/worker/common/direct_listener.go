@@ -24,6 +24,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -99,6 +100,95 @@ func (d *DirectTLSListener) Stop() {
 	d.server.GracefulStop()
 }
 
+// directStopper is the common behavior of the direct
+// listener implementations: they report their port and
+// can be stopped.
+type directStopper interface {
+	Port() int
+	Stop()
+}
+
+// RawTLSListener manages a raw TLS listener that hands
+// accepted connections to a handler without any gRPC
+// framing. It speaks the same mTLS with SHA-256
+// fingerprint pinning as DirectTLSListener.
+type RawTLSListener struct {
+	listener net.Listener
+	port     int
+	srvCtx   context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+}
+
+// StartRawTLSListener creates a raw TLS listener on
+// DirectTLSPort and accepts connections in a background
+// goroutine. Each accepted connection is served by its
+// own goroutine running handler.
+func StartRawTLSListener(
+	ctx context.Context,
+	tlsConfig *tls.Config,
+	handler func(ctx context.Context, conn net.Conn),
+) (*RawTLSListener, error) {
+	tcpLis, err := net.Listen("tcp", ":"+DirectTLSPort)
+	if err != nil {
+		return nil, fmt.Errorf("failed to listen on port %s: %w", DirectTLSPort, err)
+	}
+
+	port, err := parsePort(tcpLis.Addr())
+	if err != nil {
+		_ = tcpLis.Close()
+		return nil, err
+	}
+
+	tlsLis := tls.NewListener(tcpLis, tlsConfig)
+	srvCtx, cancel := context.WithCancel(ctx)
+
+	l := &RawTLSListener{
+		listener: tlsLis,
+		port:     port,
+		srvCtx:   srvCtx,
+		cancel:   cancel,
+	}
+
+	l.wg.Add(1)
+	go func() {
+		defer l.wg.Done()
+		for {
+			conn, err := tlsLis.Accept()
+			if err != nil {
+				if srvCtx.Err() != nil {
+					return
+				}
+				// Transient accept error; avoid a
+				// busy loop.
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			l.wg.Add(1)
+			go func() {
+				defer l.wg.Done()
+				defer func() { _ = conn.Close() }()
+				handler(srvCtx, conn)
+			}()
+		}
+	}()
+
+	return l, nil
+}
+
+// Port returns the listening port number.
+func (l *RawTLSListener) Port() int {
+	return l.port
+}
+
+// Stop cancels the listener context, closes the TLS
+// listener and waits for in-flight connections to finish.
+func (l *RawTLSListener) Stop() {
+	l.cancel()
+	_ = l.listener.Close()
+	l.wg.Wait()
+}
+
 // parsePort extracts the port number from a net.Addr.
 func parsePort(addr net.Addr) (int, error) {
 	_, portStr, err := net.SplitHostPort(addr.String())
@@ -122,9 +212,13 @@ type CertExchangeHandler struct {
 	mu             sync.Mutex
 	ServerCtx      context.Context
 	serverCert     *EphemeralCert
-	directListener *DirectTLSListener
+	directListener directStopper
 	pinnedClientFP [sha256.Size]byte
 	SyncServer     *SyncServer
+	// RawConnHandler, when set, is served on the direct
+	// TLS port instead of the gRPC SyncService. The raw
+	// listener uses the same mTLS and fingerprint pinning.
+	RawConnHandler func(ctx context.Context, conn net.Conn)
 	// ServerOptions are extra gRPC server options for
 	// the direct TLS listener. They override the
 	// listener defaults.
@@ -170,9 +264,16 @@ func (h *CertExchangeHandler) ExchangeCerts(
 	}
 
 	// Use the long-lived server context, not the per-RPC ctx.
-	dl, err := StartDirectTLSListener(
-		h.ServerCtx, tlsConfig, h.SyncServer, h.ServerOptions...,
-	)
+	var dl directStopper
+	if h.RawConnHandler != nil {
+		dl, err = StartRawTLSListener(
+			h.ServerCtx, tlsConfig, h.RawConnHandler,
+		)
+	} else {
+		dl, err = StartDirectTLSListener(
+			h.ServerCtx, tlsConfig, h.SyncServer, h.ServerOptions...,
+		)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("start direct TLS listener: %w", err)
 	}

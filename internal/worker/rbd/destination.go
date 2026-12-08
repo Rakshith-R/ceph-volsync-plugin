@@ -85,8 +85,9 @@ func newSyncServer(
 	}
 	syncServer := common.NewSyncServer(dataServer, dataServer, commitServer)
 	certHandler := &common.CertExchangeHandler{
-		ServerCtx:  ctx,
-		SyncServer: syncServer,
+		ServerCtx:      ctx,
+		SyncServer:     syncServer,
+		RawConnHandler: dataServer.HandleRawConn,
 		// The source opens one connection per data
 		// stream; keep the per-connection buffers small.
 		ServerOptions: []grpc.ServerOption{

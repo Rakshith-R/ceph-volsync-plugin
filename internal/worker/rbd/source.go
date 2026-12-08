@@ -18,19 +18,15 @@ package rbd
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"net"
 	"os"
 	"runtime"
 	"strconv"
-	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
-	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/connectivity"
 
 	"github.com/RamenDR/ceph-volsync-plugin/internal/ceph/config"
 	"github.com/RamenDR/ceph-volsync-plugin/internal/ceph/connection"
@@ -55,15 +51,6 @@ const dataConnWindowSize = 32 * 1024 * 1024
 // dataConnConnWindowSize is the per-connection
 // flow-control window of each direct TLS data connection.
 const dataConnConnWindowSize = 64 * 1024 * 1024
-
-// defaultDataConnCount is the number of direct TLS
-// data connections opened to the destination. It is
-// decoupled from DataSendWorkers: 8 CUBIC flows over a
-// single IPsec SA contend and lose cwnd; 2 TCP
-// connections with 8 multiplexed streams match
-// single/dual-flow throughput while preserving
-// multi-core TLS parallelism.
-const defaultDataConnCount = 2
 
 // dataBatchMaxBytes is the flush threshold for
 // WriteRequest batches. With 4 MiB RBD objects and a
@@ -197,101 +184,26 @@ func (w *SourceWorker) Sync(
 	destAddr := os.Getenv(constant.EnvDestinationAddress)
 	directAddr := net.JoinHostPort(destAddr, strconv.Itoa(int(resp.DirectTlsPort)))
 
-	cfg := pipeline.Config{ReadWorkers: 16, MaxWindow: 256, DataBatchMaxBytes: dataBatchMaxBytes}
+	cfg := pipeline.Config{ReadWorkers: 16, DataSendWorkers: rawDataConns, MaxWindow: 256, DataBatchMaxBytes: dataBatchMaxBytes}
 	cfg.SetDefaults()
 
-	dataConns, err := dialDataConns(
-		ctx, w.Logger, directAddr, tlsConfig, defaultDataConnCount,
+	rawConns, err := dialRawDataConns(
+		ctx, w.Logger, directAddr, tlsConfig, cfg.DataSendWorkers,
 	)
 	if err != nil {
 		return fmt.Errorf("direct TLS connect: %w", err)
 	}
-	defer closeDataConns(dataConns)
+	defer closeRawDataConns(rawConns)
 
 	if err := w.transferBlocks(
-		ctx, cfg, dataConns,
+		ctx, cfg, conn, rawStreamFactory(rawConns),
 		&rbdDiffIterWrapper{iter: iter}, device,
 		volSize, sc.fromSnapID == 0,
 	); err != nil {
 		return err
 	}
 
-	return w.closeAndSignalDone(ctx, dataConns[0])
-}
-
-// dialDataConns opens n direct TLS connections to the
-// destination and pre-warms them in parallel. A gRPC
-// connection multiplexes all of its
-// streams over one TCP connection, which a single
-// goroutine encrypts and writes; the data streams are
-// therefore spread over several connections so they
-// are neither limited to one CPU core nor to the
-// throughput of one TCP flow.
-func dialDataConns(
-	ctx context.Context, logger logr.Logger,
-	address string, tlsConfig *tls.Config, n int,
-) ([]*grpc.ClientConn, error) {
-	conns := make([]*grpc.ClientConn, 0, n)
-	for range n {
-		conn, err := common.ConnectDirectTLS(
-			ctx, logger, address, tlsConfig,
-			grpc.WithWriteBufferSize(dataConnBufferSize),
-			grpc.WithReadBufferSize(dataConnBufferSize),
-			grpc.WithInitialWindowSize(dataConnWindowSize),
-			grpc.WithInitialConnWindowSize(dataConnConnWindowSize),
-		)
-		if err != nil {
-			closeDataConns(conns)
-			return nil, err
-		}
-		conns = append(conns, conn)
-	}
-	// Pre-warm the connections in parallel so the
-	// first Write stream does not pay the TCP and TLS
-	// handshake. Do not fail if a connection is not
-	// Ready within the timeout: gRPC connects lazily
-	// and a valid connection may become usable later.
-	prewarmCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	var g errgroup.Group
-	for _, conn := range conns {
-		conn.Connect()
-		g.Go(func() error {
-			for {
-				state := conn.GetState()
-				if state == connectivity.Ready || state == connectivity.Shutdown {
-					return nil
-				}
-				if !conn.WaitForStateChange(prewarmCtx, state) {
-					return nil
-				}
-			}
-		})
-	}
-	_ = g.Wait()
-	return conns, nil
-}
-
-func closeDataConns(conns []*grpc.ClientConn) {
-	for _, conn := range conns {
-		_ = conn.Close()
-	}
-}
-
-// dataStreamFactory returns a StreamFactory that opens
-// Write streams on conns in round-robin order.
-func dataStreamFactory(
-	conns []*grpc.ClientConn,
-) pipeline.StreamFactory {
-	var next atomic.Uint64
-	return func(
-		ctx context.Context,
-	) (grpc.BidiStreamingClient[
-		apiv1.WriteRequest, apiv1.WriteResponse,
-	], error) {
-		i := (next.Add(1) - 1) % uint64(len(conns))
-		return apiv1.NewSyncServiceClient(conns[i]).Write(ctx)
-	}
+	return w.closeAndSignalDone(ctx, conn)
 }
 
 // transferBlocks runs the pipeline for the blocks
@@ -300,7 +212,8 @@ func dataStreamFactory(
 func (w *SourceWorker) transferBlocks(
 	ctx context.Context,
 	cfg pipeline.Config,
-	dataConns []*grpc.ClientConn,
+	commitConn *grpc.ClientConn,
+	streamFactory pipeline.StreamFactory,
 	iter diffIterator,
 	device *device,
 	volSize uint64,
@@ -317,7 +230,7 @@ func (w *SourceWorker) transferBlocks(
 	p := pipeline.New(cfg)
 	reader := &deviceDataReader{device: device}
 	if err := p.Run(
-		ctx, adapter, reader, dataStreamFactory(dataConns), win,
+		ctx, adapter, reader, streamFactory, win,
 	); err != nil {
 		return err
 	}
@@ -348,10 +261,17 @@ func (w *SourceWorker) transferBlocks(
 		}
 	}
 
+	if commitConn == nil {
+		w.Logger.Info(
+			"No commit connection, skipping commit",
+		)
+		return nil
+	}
+
 	// Send commit for the device
 	commitStart := time.Now()
 	commitStream, err := apiv1.NewSyncServiceClient(
-		dataConns[0],
+		commitConn,
 	).Commit(ctx)
 	if err != nil {
 		return fmt.Errorf("open commit stream: %w", err)
