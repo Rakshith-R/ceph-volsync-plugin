@@ -77,12 +77,13 @@ const rawDataConns = 8
 const rawWriteWorkersPerConn = 2
 
 // rawMaxPacingRatePerConn is the per-connection pacing rate
-// applied via SO_MAX_PACING_RATE. 30 MiB/s per conn x 8 conns
-// = 240 MiB/s aggregate. Setting SO_MAX_PACING_RATE activates
-// kernel internal TCP pacing (SK_PACING_NEEDED) without
-// requiring the fq qdisc or privileges, eliminating line-rate
-// micro-bursts that overflow the Submariner IPsec gateway queue.
-const rawMaxPacingRatePerConn uint64 = 30 * 1024 * 1024
+// applied via SO_MAX_PACING_RATE. 1 GiB/s per conn. Setting
+// SO_MAX_PACING_RATE activates kernel internal TCP pacing
+// (SK_PACING_NEEDED) without requiring the fq qdisc or
+// privileges, but without capping healthy flows when another
+// flow backs off after a drop. 1 << 30 = 1,073,741,824 fits
+// in signed 32-bit int.
+const rawMaxPacingRatePerConn uint64 = 1024 * 1024 * 1024
 
 // rawWriteQueueDepth is the buffer size of the per-conn
 // write channel. It keeps network receive completely

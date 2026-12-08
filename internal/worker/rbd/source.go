@@ -54,10 +54,10 @@ const dataConnConnWindowSize = 64 * 1024 * 1024
 
 // dataBatchMaxBytes is the flush threshold for
 // WriteRequest batches. With 4 MiB RBD objects and a
-// >= check in StageSendData, 8 MiB flushes 1x 4 MiB
-// chunk per WriteRequest, minimizing tail finish
-// spread across streams and per-message heap allocations.
-const dataBatchMaxBytes = 8 * 1024 * 1024
+// >= check in StageSendData, 16 MiB flushes 3x 4 MiB
+// chunks per WriteRequest (matching opt4's 869 flushes),
+// instead of 8 MiB's 2,583 flushes.
+const dataBatchMaxBytes = 16 * 1024 * 1024
 
 // SourceWorker represents an RBD source worker
 // instance.
